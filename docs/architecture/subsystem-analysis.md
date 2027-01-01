@@ -9,15 +9,17 @@
 ## Table of Contents
 
 1. [Executive Summary](#executive-summary)
-2. [Current Module Landscape](#current-module-landscape)
-3. [Proposed Logical Subsystems](#proposed-logical-subsystems)
-4. [Cross-Cutting Concerns That Block Clean Separation](#cross-cutting-concerns)
-5. [Frontend and JSP Analysis](#frontend-and-jsp-analysis)
-6. [Persistence Architecture](#persistence-architecture)
-7. [Portlet Removal Blast Radius](#portlet-removal-blast-radius)
-8. [Recommended Subsystem Boundaries](#recommended-subsystem-boundaries)
-9. [Recommended First Moves (uPortal 6)](#recommended-first-moves)
-10. [Appendix: Module Dependency Matrix](#appendix-module-dependency-matrix)
+2. [Status against uPortal 6.0](#status-against-uportal-60)
+3. [Current Module Landscape](#current-module-landscape)
+4. [Proposed Logical Subsystems](#proposed-logical-subsystems)
+5. [Cross-Cutting Concerns That Block Clean Separation](#cross-cutting-concerns)
+6. [Frontend and JSP Analysis](#frontend-and-jsp-analysis)
+7. [Persistence Architecture](#persistence-architecture)
+8. [Portlet Removal Blast Radius](#portlet-removal-blast-radius)
+9. [Recommended Subsystem Boundaries](#recommended-subsystem-boundaries)
+10. [Recommended First Moves (uPortal 6)](#recommended-first-moves)
+11. [Consolidating split packages](#consolidating-split-packages)
+12. [Appendix: Module Dependency Matrix](#appendix-module-dependency-matrix)
 
 ---
 
@@ -39,6 +41,63 @@ dependencies prevent clean separation today. The biggest blockers are:
   Spring upgrade.
 
 Java 9+ module boundaries are achievable if we address these blockers incrementally.
+
+---
+
+## Status against uPortal 6.0
+
+Measured at the head of [#3067](https://github.com/uPortal-Project/uPortal/pull/3067)
+(`0fbdfec0`, 2026-12-31) against master (`45f199c3`, 2026-12-09).
+
+#3067 is a platform migration, not an architectural refactor. It moves the portal to Java 25/21,
+Jakarta EE 11, Tomcat 11, Spring 7 and Hibernate 7.4 while holding the module structure still.
+**None of the First Moves below has been taken.** Holding the structure still was right -- changing
+architecture and platform together would have made the change unreviewable -- but the coupling is
+not standing still on its own:
+
+| Measure | master | #3067 |
+|---------|--------|-------|
+| Modules with Java source | 50 | 58 |
+| Split packages (one package, more than one module) | 47 | 45 |
+| `GroupService.` static call sites | 173 | **193** |
+| `uPortal-utils-core` Java files | 186 | 199 |
+| `uPortal-core` Java files | 72 | 82 |
+| `uPortal-rendering` Java files | 198 | 215 |
+
+`GroupService` is the one to watch. It was 173 on master, 185 in early December and 193 now: the
+static factory is still the path of least resistance, so every week of work adds call sites that
+First Move 4 will have to undo. That cost compounds until the injection is done.
+
+What #3067 changes in this work's favour is the safety margin. Unit tests went from 934 to 3,696,
+and uPortal-start gained 631 Playwright tests across Chromium, Firefox and WebKit. The extractions
+below were specified against 934 tests. They are far cheaper to attempt now, and they should begin
+**after** #3067 merges -- package moves are what make a change that size impossible to rebase.
+
+Modules added: `uPortal-admin-pages`, `uPortal-db-migrate`, `uPortal-hibernate7-dialects`,
+`uPortal-spring-portlet`, `uPortal-utils-cache`, `uPortal-webcomponents`, and the six
+`uPortal-pluto` modules. Removed: `uPortal-api-search`, `uPortal-groups-ldap`, `uPortal-hibernate`.
+
+### The portlet strategy changed
+
+The "Portlet Removal Blast Radius" section below assumed uPortal would drop portlet hosting.
+[ADR 0011](../developer/adr/0011-keep-portlet-mvc-and-pluto-in-uportal-and-transform-portlet-wars.md)
+decided otherwise: Apache Pluto 2.1.0-M3 and Spring Portlet MVC are built from vendored sources with
+`javax.portlet` compiled against `jakarta.servlet`, and uPortal-start transforms portlet WARs at
+build time. Sakai merged the same design in October 2026.
+
+[ADR 0012](../developer/adr/0012-replace-built-in-portlets-before-the-jakarta-switch.md) replaces
+uPortal's *own* built-in portlets with web components and Thymeleaf pages. The blast radius
+therefore applies to internal portlets, which are going, and not to adopters' portlets, which keep
+working. Read the Tier 4 "already clean" column as still valid and Tiers 1-3 as internal-only.
+
+### One subsystem is now stubbable
+
+`NoOpPortalEventFactory` and `EventsSubsystemBoundaryTest` landed on #3067 in `c5ec4e40`. The events
+subsystem can be switched off with the `stub-events` Spring profile, and an ArchUnit rule frozen
+against the existing store keeps anything outside `org.apereo.portal.events` from reaching into
+`aggr`, `handlers`, `tincan` or `analytics`. It records 396 uses today, most of them the analytics
+admin UI that ADR 0012 deletes. That is the pattern the rest of this document is aiming at, on the
+smallest subsystem: nothing breaks when events go quiet.
 
 ---
 
@@ -222,13 +281,14 @@ These are the key blockers to clean subsystem separation:
 
 | Concern | Impact | Details |
 |---------|--------|---------|
-| **`uPortal-utils-core` mega-module** | CRITICAL | Aggregates 80+ deps (Spring, Hibernate, EHCache, Guava, Lucene, JGroups, AspectJ, etc.). Depended on by nearly everything. Must decompose first. |
-| **`GroupService` singleton** | HIGH | Static factory used instead of DI throughout. Blocks groups extraction. |
+| **`uPortal-utils-core` mega-module** | CRITICAL | Aggregates 80+ deps (Spring, Hibernate, Caffeine, Guava, Lucene, JGroups, AspectJ, etc.). Depended on by nearly everything. Must decompose first. **199 Java files** at `0fbdfec0`, up from 186, despite `uPortal-utils-cache` being split out. |
+| **`GroupService` singleton** | HIGH | Static factory used instead of DI throughout. Blocks groups extraction. **193 static call sites** at `0fbdfec0`, up from 173 on master and 185 in early December -- it is still growing. |
 | **Portlet object model in `core`** | HIGH | `IPortletWindow extends Pluto PortletWindow` - Pluto in the core interfaces. |
 | **`security-core` hub** | MEDIUM | 7 modules depend on it. Needs thin API vs. thick impl split. |
 | **Bidirectional layout/rendering** | MEDIUM | `layout-impl` depends on `rendering` AND vice versa. |
 | **Spring XML configuration** | MEDIUM | ~70 XML context files in `webapp` wire everything together. |
 | **Legacy raw JDBC** | MEDIUM | `RDBMDistributedLayoutStore` and `RDBMUserIdentityStore` bypass ORM. |
+| **Split packages** | HIGH | 45 packages are declared in more than one Gradle module. Blocks JPMS outright (a package may be exported by only one module) and is the mechanical form of the two hubs above. See [Consolidating split packages](#consolidating-split-packages). |
 
 ---
 
@@ -586,6 +646,20 @@ Key design decisions:
 
 These are ordered by dependency -- each step unblocks the next.
 
+Status at `0fbdfec0` (2026-12-31):
+
+| # | Move | Status |
+|---|------|--------|
+| 1 | Decompose `uPortal-utils-core` | Open. `uPortal-utils-cache` was split out, but the module grew 186 -> 199 files. |
+| 2 | Split `core` into `core-api` and `core-portlet` | Open. `uPortal-core` grew 72 -> 82 files. |
+| 3 | Extract the rendering pipeline from the portlet container | Open, and re-scoped: ADR 0011 keeps a vendored Pluto, so this is now about a clean extension point rather than a prelude to removal. |
+| 4 | Replace the `GroupService` singleton with injection | Open, and getting worse: 173 -> 185 -> 193 call sites. |
+| 5 | Extract persistence commons | Open. `BaseJpaDao` and `BasePortalJpaDao` are still in `utils-core`. |
+| 6 | Modernize the frontend | Largely done. `uPortal-webcomponents` exists, admin pages are Spring MVC with Thymeleaf, ADR 0013 settles Lit/Vite/Vitest/XState, and the web-component repos are being rewritten on Lit. About 16 built-in portlets remain on Portlet MVC. |
+| 7 | Expand Soffit as the bridge | Open. |
+
+Start them after #3067 merges, not before.
+
 ### 1. Decompose `uPortal-utils-core`
 
 Split the 80+ dependency mega-module into focused libraries:
@@ -636,6 +710,79 @@ raw JDBC. Adopt Liquibase or Flyway for schema management.
 `soffit-core` is already the architecture we want post-portlets. Make the connector
 work as a servlet filter (not just a portlet) so content integration doesn't require the
 portlet container.
+
+---
+
+## Consolidating split packages
+
+45 packages are declared in more than one Gradle module at `0fbdfec0`. All of them are uPortal's
+own: the vendored `uPortal-pluto` and `uPortal-spring-portlet` modules added none.
+
+Treat this as its own workstream. It is the mechanical form of the two coupling hubs -- nearly every
+split package has `uPortal-utils-core` or `uPortal-core` on one side. It blocks JPMS, since a
+package may be exported by only one module. And unlike "decompose the mega-module", each
+consolidation is a small change with an obvious finish line.
+
+Several of them *are* the First Moves expressed as files: `org.apereo.portal.jpa` in `utils-core` is
+`BaseJpaDao` and `BasePortalJpaDao` (First Move 5), and `org.apereo.portal.layout` in `core` is
+`IUserLayout` and `IUserLayoutManager` (First Move 2).
+
+### Tier 1: two modules, three files or fewer on the minority side
+
+The destination column is the module holding the majority. **It is a starting point, not a
+verdict**: where the majority side is `uPortal-core` the move is probably the other way, because
+First Move 2 wants `core` thinner, not fatter.
+
+| Package | Files | From | Suggested destination |
+|---------|-------|------|----------------------|
+| `org.apereo.portal.character.stream.events` | 3 | `uPortal-rendering` | `uPortal-utils-core` |
+| `org.apereo.portal.events` | 3 | `uPortal-utils-core` | `uPortal-events` |
+| `org.apereo.portal.io.xml` | 1 | `uPortal-core` | `uPortal-io-core` |
+| `org.apereo.portal.jdbc` | 1 | `uPortal-rdbm` | `uPortal-utils-core` |
+| `org.apereo.portal.jmx` | 1 | `uPortal-rendering` | `uPortal-utils-jmx` |
+| `org.apereo.portal.jpa.cache` | 1 | `uPortal-utils-core` | `uPortal-rdbm` |
+| `org.apereo.portal.layout.dlm.providers` | 1 | `uPortal-layout-core` | `uPortal-layout-impl` |
+| `org.apereo.portal.layout.dlm.remoting` | 3 | `uPortal-api-rest` | `uPortal-api-internal` |
+| `org.apereo.portal.layout.node` | 1 | `uPortal-core` | `uPortal-layout-core` |
+| `org.apereo.portal.permission.target` | 1 | `uPortal-security-core` | `uPortal-security-permissions` |
+| `org.apereo.portal.portlet` | 2 | `uPortal-utils-core` | `uPortal-rendering` |
+| `org.apereo.portal.portlet.om` | 1 | `uPortal-content-portlet` | `uPortal-core` |
+| `org.apereo.portal.portlet.rendering.worker` | 3 | `uPortal-web` | `uPortal-rendering` |
+| `org.apereo.portal.portlets` | 3 | `uPortal-portlets` | `uPortal-api-internal` |
+| `org.apereo.portal.portlets.account` | 3 | `uPortal-portlets` | `uPortal-api-internal` |
+| `org.apereo.portal.portlets.error` | 1 | `uPortal-web` | `uPortal-api-internal` |
+| `org.apereo.portal.portlets.search` | 1 | `uPortal-portlets` | `uPortal-api-internal` |
+| `org.apereo.portal.rest.layout` | 1 | `uPortal-marketplace` | `uPortal-api-rest` |
+| `org.apereo.portal.rest.utils` | 1 | `uPortal-core` | `uPortal-api-rest` |
+| `org.apereo.portal.soffit` | 2 | `uPortal-soffit-core` | `uPortal-soffit-connector` |
+| `org.apereo.portal.spring.context` | 2 | `uPortal-events` | `uPortal-spring` |
+| `org.apereo.portal.tenants` | 1 | `uPortal-core` | `uPortal-tenants` |
+| `org.apereo.portal.url.processing` | 2 | `uPortal-url` | `uPortal-layout-impl` |
+| `org.apereo.portal.user` | 1 | `uPortal-layout-impl` | `uPortal-core` |
+| `org.apereo.portal.utils.cache` | 2 | `uPortal-events` | `uPortal-utils-core` |
+| `org.apereo.portal.utils.threading` | 2 | `uPortal-core` | `uPortal-utils-core` |
+
+### Tier 2: needs a design decision, not a move
+
+`org.apereo.portal.url` (6 modules), the root `org.apereo.portal` (5),
+`org.apereo.portal.portlet.container.services` (4), `org.apereo.portal.security` and
+`org.apereo.portal.security.provider` (4 each), `org.apereo.portal.services` (4),
+`org.apereo.portal.utils` (4). Each needs a decision about what the owning module *is*.
+
+### One to leave alone
+
+`org.apereo.portal.spring.locator` spans five modules and should not be consolidated. It is the
+static service-locator pattern -- the same antipattern as the `GroupService` singleton, and for the
+same reason. Moving those classes together would tidy the symptom and keep the disease. They want
+deleting in favour of injection.
+
+### Keeping it fixed
+
+Add a build check that fails when a package is declared in more than one module, with the current
+45 recorded as a list that may only shrink. The codebase reached 45 by accretion, not by decision,
+and will do so again. This is the shape already used by `MigrationFreezeRulesTest`,
+`EventsSubsystemBoundaryTest` and the `expected-import.diff` snapshots: a recorded debt list that
+the build defends.
 
 ---
 
